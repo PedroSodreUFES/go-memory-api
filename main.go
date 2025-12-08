@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -10,6 +12,25 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
+
+type Response struct {
+	Error string `json:"error,omitempty"`
+	Data any `json:"data,omitempty"`
+}
+
+func sendJSON(w http.ResponseWriter, resp Response, status int) {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		sendJSON(w, Response{Error: "Something went wrong."}, http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(status)
+	if _, err := w.Write(data); err != nil {
+		fmt.Println("Erro ao enviar resposta:", err)
+		return
+	}
+}
 
 type User struct {
 	Username string
@@ -52,7 +73,7 @@ func main() {
 	r.Group(func(r chi.Router) {
 		r.Use(jsonMiddleware)
 		r.Get("/user/{id:[0-9]+}", handleGetUser(db)) // Pegar pathparam COM REGEX
-		r.Post("/user", handlePostUser)
+		r.Post("/user", handlePostUser(db))
 	})
 
 	if err := http.ListenAndServe(":8080", r); err!= nil {
@@ -74,17 +95,40 @@ func handleGetUser(db map[int64]User) http.HandlerFunc {
 		id, _ := strconv.ParseInt(idStr, 10, 64)
 
 		user, ok := db[id]
-		if ok {
-			data, err := json.Marshal(user)
-			if err != nil {
-				panic(err)
-			}
-
-			_, _ = w.Write(data)
+		if !ok {
+			sendJSON(w, Response{Error: "User not found."}, http.StatusNotFound)
+			return
 		}
+
+		sendJSON(w, Response{Data: user}, http.StatusOK)
 	}
 }
 
-func handlePostUser(w http.ResponseWriter, r *http.Request) {
+func handlePostUser(db map[int64]User) http.HandlerFunc {
+	return func (w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 10000)
+	data, err := io.ReadAll(r.Body)
+	// validação de erros
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			sendJSON(w, Response{Error: "Body too large."}, http.StatusRequestEntityTooLarge)
+			return
+		}
 
+		fmt.Println(err)
+		sendJSON(w, Response{Error: "Something went wrong."}, http.StatusInternalServerError)
+		return 
+	}
+
+	var user User
+	if err := json.Unmarshal(data, &user); err != nil {
+		sendJSON(w, Response{Error: "Invalid body."}, http.StatusUnprocessableEntity)
+		return
+	}
+
+	db[user.ID] = user
+
+	w.WriteHeader(http.StatusCreated)
+}
 }
